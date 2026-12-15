@@ -819,6 +819,11 @@ def main(argv=None) -> int:
     ap = argparse.ArgumentParser(prog="ccpool", description=__doc__.split("\n")[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
 
+    pool = sub.add_parser("pool", help="Claude and Codex capacity and usage (JSON)")
+    if "pool" in (sys.argv[1:] if argv is None else argv)[:1]:
+        import pool_cli
+        pool_cli.register(pool, HOME, write_atomic)
+
     p = sub.add_parser("add", help="store a token (read from stdin)")
     p.add_argument("name"); p.set_defaults(fn=cmd_add)
 

@@ -4,8 +4,9 @@ Run Claude Code across a pool of accounts, rotating automatically when one hits
 its rate limit.
 
 Based on the idea behind [torkay/ccpool](https://github.com/torkay/ccpool), but
-a much simpler take: three Python files, standard library only, no daemon, no
-config format, no database. A 0600 JSON vault, a small state file and two logs.
+a standard-library Python implementation. The optional `ccpool pool` commands
+also report Claude and Codex capacity and launch an explicitly selected Codex
+profile. They run independently of Prosper and dch.
 
 ## Install
 
@@ -20,7 +21,82 @@ git clone https://github.com/ventsislav-georgiev/ccpool
 ln -s "$PWD/ccpool/ccpool.py" ~/.local/bin/ccpool
 ```
 
-Requires Python 3 and the `claude` CLI on PATH.
+Use Python 3.10+ and the CLI for the provider you run. For the new pool
+commands, run from this source checkout and keep all Python modules together.
+An older Homebrew package may only include the Claude commands.
+
+## AgentPool
+
+The `pool` commands produce JSON for local clients. Successful launches hand the
+terminal to Codex. Command errors return exit code 2. A snapshot only reads local
+files. `ccpool status` remains the separate Claude command that sends quota probes.
+
+```sh
+ccpool pool status
+ccpool pool pin claude SESSION_ID
+ccpool pool usage --days 7
+```
+
+Claude observations come from the existing proxy's `usage.jsonl` and active
+account-wide cooldowns in `state.json`. An account without a recent log entry
+may be missing. The session key is the Claude session ID for the main agent,
+or `SESSION_ID/AGENT_ID` for a worker. Pins are observations from the last
+hour, so they can differ from live proxy assignments.
+
+### Codex profiles
+
+Register an existing, signed-in Codex home you control. The local label refers
+to that directory. Use distinct directories for distinct profiles and one label
+per account to avoid counting the same quota twice. Codex handles authentication.
+The pool never imports its credentials.
+
+```sh
+ccpool pool register work "$HOME/.codex"
+ccpool pool refresh work
+ccpool pool check codex work
+ccpool pool launch work
+ccpool pool hold work --hours 2
+ccpool pool release work
+ccpool pool forget work
+```
+
+`refresh` asks the [Codex app server](https://developers.openai.com/codex/app-server/)
+for `account/rateLimits/read` using the selected `CODEX_HOME`. It requires
+an eligible signed-in account. `launch` refreshes and checks the named profile
+before starting Codex, forwarding arguments after `--` directly. A blocked or
+unverified selection fails. It never retries with a different login or moves
+a running conversation. A hold affects new launches through this command.
+Forgetting removes the registration and leaves the Codex home and usage history
+intact. Historical totals group by label, so avoid recycling labels.
+
+### Live telemetry and accounting
+
+An integration that already receives Codex app-server notifications can pipe
+one live JSON message per line to `ccpool pool observe work`. It accepts
+`account/rateLimits/updated` and `thread/tokenUsage/updated` and prints only
+normalized samples. It timestamps events on receipt. Use a single live feed
+per profile. A normal interactive launch does not supply these notifications.
+Only the observation feed supplies Codex thread pins and token history.
+
+* `pool status` groups accounts and capacity by provider. For each window,
+  `known` counts usable samples and `free` adds their remaining fractions.
+  Two accounts with 20% and 40% left contribute 0.6 account equivalents.
+  This is an unweighted estimate. Keep providers and windows separate.
+* Quota samples expire after 15 minutes or at reset, whichever comes first.
+  Unknown or expired windows add no capacity. Held accounts are excluded.
+  `pool check PROVIDER LABEL` validates the observed shared windows without
+  reserving capacity. Model-specific Claude limits are displayed separately.
+* `pool usage --days 1|7|14` returns account and session totals. Claude counts
+  each response. Codex reports cumulative counts, so the first observed value
+  per thread is a baseline and repeat updates add zero. Earlier usage and
+  usage before the first sample are unknown. Cache reads can be part of input
+  counts. These numbers measure tokens, not charges.
+
+New local files in `CCPOOL_HOME` include `codex-profiles.json` (labels, paths,
+registration and hold times), its lock file, and `codex-usage.jsonl` (quota
+samples, thread IDs and token counters). The registry and usage log are created
+with mode 0600. The log grows until archived. Keep it private.
+
 
 ## Use
 
