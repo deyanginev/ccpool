@@ -228,7 +228,15 @@ def main():
         print(f"       ({len(CONNS)} upstream connection(s) for 4 requests)")
 
         print("A pooled connection the far end already closed is not a failure")
-        idle = P.POOL.get("three") or []
+        # The response reaches the client before stream_down checks the
+        # connection back in. Wait for that handoff before simulating a close.
+        deadline = time.monotonic() + 3
+        while True:
+            with P.POOL_LOCK:
+                idle = list(P.POOL.get("three", ()))
+            if idle or time.monotonic() >= deadline:
+                break
+            time.sleep(.01)
         check("there is something in the pool to go stale", idle, P.POOL)
         for conn in idle:
             conn.sock.close()          # server-side close, invisible until used
@@ -306,7 +314,7 @@ def main():
         print("\nEach session gets an account of its own")
         def fresh():
             SPENT.clear(); OVERLOAD.clear(); FULL.clear(); SEEN.clear()
-            P.PINS.clear(); P.STEP.clear(); P.CAP.clear()
+            P.PINS.clear(); P.STEP.clear(); P.CAP.clear(); P.WEEKLY.clear()
             C.write_atomic(C.STATE, {"current": "one"})
         def via(session, agent=None):
             SEEN.clear()
@@ -381,6 +389,43 @@ def main():
         check("and it is relearned from usage.jsonl at startup",
               P.CAP.get("two", [0, 0])[1] >= 0.05
               and abs(P.capacity("two") - 1.0) < 0.01, P.CAP)
+        fresh()
+
+        print("\nSoft placement preferences preserve pins and do not bench accounts")
+        fresh()
+        P.CAP.update({"one": [12, 1], "two": [1, 1], "three": [1, 1]})
+        P.STEP["one"] = [later, .80, 0.0]
+        check("the large account wins on headroom by default",
+              P.place("opus", {"three"}) == "one")
+        P.PLACEMENT_THRESHOLD = 80
+        check("at the soft threshold a smaller account under it wins",
+              P.place("opus", {"three"}) == "two")
+        P.PINS["warm/"] = ("one", time.time())
+        check("a warm session and its worker stay over threshold",
+              P.choose("warm/", "opus", set()) == "one" and
+              P.choose("warm/worker", "opus", set()) == "one")
+        P.STEP["two"] = [later, .85, 0.0]
+        check("if all are over threshold placement still works",
+              P.place("opus", {"three"}) == "one" and not C.cooldowns("one"))
+        P.PLACEMENT_THRESHOLD = 100
+
+        fresh()
+        weekly_reset = time.time() + 6 * 86400
+        P.record_utilization("one", {
+            P.PREFIX + "7d-opus-utilization": "0.95",
+            P.PREFIX + "7d-opus-reset": str(weekly_reset)})
+        check("pace steers only the model that draws on the weekly claim",
+              P.place("opus", set()) == "two" and P.place("sonnet", set()) == "one")
+        P.remember_weekly("one", {"seven_day_opus": {"utilization": .95, "reset": time.time() - 1}})
+        check("an expired weekly reading no longer steers placement",
+              P.place("opus", set()) == "one")
+        with open(home / "usage.jsonl", "a") as fh:
+            fh.write(json.dumps({"t": time.time(), "acct": "one",
+                     "limits": {"seven_day": {"utilization": "0.95", "reset": weekly_reset}}}) + "\n")
+        P.WEEKLY.clear()
+        P.load_usage()
+        check("restarting restores weekly pressure from the existing usage log",
+              P.place("sonnet", set()) != "one" and P.place("opus", {"two", "three"}) == "one")
         fresh()
 
         print("\nA throttled conversation moves once, and back if that did not help")

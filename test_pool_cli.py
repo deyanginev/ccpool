@@ -26,6 +26,12 @@ print('{"id":1,"result":{}}', flush=True)
 assert json.loads(input())["method"] == "initialized"
 assert json.loads(input())["method"] == "account/rateLimits/read"
 mode = os.environ.get("MODE")
+replacement = os.environ.get("REPLACE_PROFILE")
+if replacement:
+    registry = Path(os.environ["CCPOOL_HOME"]) / "codex-profiles.json"
+    profiles = json.loads(registry.read_text())
+    profiles[os.environ["REPLACE_ACCOUNT"]]["home"] = replacement
+    registry.write_text(json.dumps(profiles))
 if mode == "timeout":
     time.sleep(20)
 if mode == "error":
@@ -86,6 +92,97 @@ class PoolCLI(unittest.TestCase):
         self.assertFalse(self.cli("status")["providers"]["codex"]["accounts"])
         self.cli("register", "work", str(self.profile))
         self.assertIn("unknown", self.cli("check", "codex", "work", fails=True))
+
+    def codex_sample(self, account="work", session=None, at=None, used=25):
+        now = time.time() if at is None else at
+        row = {"at": now, "provider": "codex", "account": account,
+               "limits": {"five_hour": {"used_percent": used,
+                                           "resets_at": now + 600,
+                                           "window_minutes": 300}}}
+        if session is not None:
+            row["session"] = session
+        return row
+
+    def test_select_and_launch_auto_use_fresh_registered_codex_status(self):
+        now = time.time()
+        (self.home / "codex-usage.jsonl").write_text(json.dumps(
+            self.codex_sample(session="same", at=now)) + "\n")
+        selected = self.cli("select", "codex", "--session", "same", "--threshold", "100")
+        self.assertEqual(selected["account"], "work")
+        self.assertEqual(selected["reason"], "pinned")
+        self.assertNotIn("same", json.dumps(selected))
+        self.assertEqual(
+            self.cli("launch-auto", "--session", "same", "--threshold", "100", "--", "a; b"),
+            {"launched": ["a; b"]},
+        )
+        self.assertEqual(self.cli("launch-auto", "--session", "same"), {"launched": []})
+
+    def test_explicit_auto_label_and_no_fallback_after_refresh_refusal(self):
+        other = self.root / "explicit auto"
+        other.mkdir()
+        self.cli("register", "auto", str(other))
+        self.env["EXPECTED_HOME"] = str(other)
+        self.assertEqual(self.cli("launch", "auto", "--", "--help"), {"launched": ["--help"]})
+        log = self.home / "codex-usage.jsonl"
+        with log.open("a") as stream:
+            print(json.dumps(self.codex_sample("work", used=5)), file=stream)
+        self.assertEqual(self.cli("select", "codex")["account"], "work")
+        self.env.update(EXPECTED_HOME=str(self.profile), MODE="full")
+        self.assertIn("exhausted", self.cli("launch-auto", fails=True))
+        self.assertEqual(self.cli("select", "codex")["account"], "auto")
+        self.assertEqual(len(log.read_text().splitlines()), 3)
+
+    def test_invalid_placement_threshold_fails_before_launch(self):
+        for value in ("49", "101", "not-a-number"):
+            self.assertIn("threshold", self.cli("launch-auto", "--threshold", value, fails=True))
+        self.assertFalse((self.home / "codex-usage.jsonl").exists())
+
+    def test_launch_auto_fails_closed_without_fresh_codex_status(self):
+        self.assertFalse((self.home / "codex-usage.jsonl").exists())
+        self.cli("launch-auto", "--", "should-not-run", fails=True)
+        self.assertFalse((self.home / "codex-usage.jsonl").exists())
+
+    def test_launch_auto_fails_if_selected_profile_changes_during_refresh(self):
+        other = self.root / "other profile"
+        replacement = self.root / "replacement profile"
+        other.mkdir()
+        replacement.mkdir()
+        self.cli("register", "other", str(other))
+        now = time.time()
+        (self.home / "codex-usage.jsonl").write_text(json.dumps(
+            self.codex_sample(account="other", session="target", at=now)) + "\n")
+        self.env.update({"EXPECTED_HOME": str(other), "REPLACE_PROFILE": str(replacement),
+                         "REPLACE_ACCOUNT": "other"})
+        error = self.cli("launch-auto", "--session", "target", "--", "should-not-run", fails=True)
+        self.assertIn("profile changed", error)
+
+    def test_select_claude_is_advisory_from_recent_local_usage(self):
+        now = int(time.time())
+        row = {"t": now, "acct": "claude-work", "model": "opus", "conv": "same/",
+               "usage": {"input_tokens": 10, "output_tokens": 2},
+               "limits": {"five_hour": {"utilization": "0.2", "reset": str(now + 600)}}}
+        (self.home / "usage.jsonl").write_text(json.dumps(row) + "\n")
+        selected = self.cli("select", "claude", "--session", "same")
+        self.assertEqual(selected["account"], "claude-work")
+        self.assertEqual(selected["reason"], "pinned")
+        self.assertNotIn("same", json.dumps(selected))
+
+    def test_claude_learned_capacity_and_soft_threshold_with_no_writes(self):
+        now = int(time.time())
+        rows = []
+        # The larger plan has more absolute headroom even at 80% used.
+        for name, usage, tokens in (("large", .8, 12000), ("small", .2, 1000)):
+            for used in (usage - .1, usage):
+                rows.append(dict(t=now, acct=name, model="opus", usage={"output_tokens": tokens},
+                                 limits={"five_hour": {"utilization": used, "reset": now + 600}}))
+        (self.home / "usage.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
+        (self.home / "vault.json").write_text("must not be read")
+        before = {p.name: p.read_bytes() for p in self.home.iterdir()}
+        self.assertEqual(self.cli("select", "claude")["account"], "large")
+        self.env["CCPOOL_PLACEMENT_THRESHOLD"] = "80"
+        self.assertEqual(self.cli("select", "claude")["account"], "small")
+        self.assertEqual(self.cli("select", "claude", "--threshold", "90")["account"], "large")
+        self.assertEqual({p.name: p.read_bytes() for p in self.home.iterdir()}, before)
 
     def test_error_and_timeout(self):
         self.env["MODE"] = "error"

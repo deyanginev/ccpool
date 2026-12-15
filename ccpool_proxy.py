@@ -48,6 +48,8 @@ import zlib
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import agentpool
+from pool_capacity import Estimator, HISTORY_DAYS
 import ccpool as C  # noqa: E402
 import ccpool_watch as W  # noqa: E402
 
@@ -77,6 +79,7 @@ LOCK = threading.Lock()
 # a session id (`ccpool run`, other clients) still follow C.pick().
 PINS: dict[str, tuple[str, float]] = {}
 PIN_IDLE = 3600     # the longest prompt-cache TTL: after that there is nothing to keep
+PLACEMENT_THRESHOLD = 100  # percent, independent of hard exhaustion
 BACKOFF = (1, 2, 4)  # seconds between same-account retries of a throttled request
 
 
@@ -148,96 +151,62 @@ def choose(key: str | None, model: str | None, tried: set[str],
 
 
 def place(model: str | None, tried: set[str]) -> str | None:
-    """Caller holds LOCK. Where a new or moving session goes: the eligible
-    account with the most five-hour headroom per live session on it --
-    (1 - utilization) x capacity / (sessions + 1). Plans differ up to 12x in
-    capacity, so a session on a small one would run it out and move (cold
-    cache) far sooner. Live = pinned within the hour: a session idle on its
-    user still holds a warm cache. Ties: the window that rolls over soonest."""
+    """Rank new placements only. choose() has already tried the warm pins."""
     now = time.time()
     load: dict[str, set] = {}
     for k, (acct, _) in PINS.items():
         load.setdefault(acct, set()).add(k.split("/", 1)[0])
     names = list(C.accounts())
     ready = [n for n in names if n not in tried and C.eligible(n, model, now)]
-    return min(ready, key=lambda n: (-(1 - util_now(n, now)) * capacity(n)
-                                     / (len(load.get(n, ())) + 1),
-                                     C.reset_at(n, "five_hour"),
-                                     names.index(n)), default=None)
+
+    def rank(name):
+        windows = WEEKLY.get(name, {})
+        pace = min((agentpool.weekly_pace(*windows[claim], now)
+                    for claim in W.claims_for(model) if claim in windows), default=1.0)
+        priority = agentpool.placement_rank(util_now(name, now), capacity(name),
+                                            len(load.get(name, ())), pace, PLACEMENT_THRESHOLD)
+        return priority, C.reset_at(name, "five_hour")
+
+    # min retains the existing vault order on ties.
+    return min(ready, key=rank, default=None)
 
 
-# --- capacity: what one point of five-hour utilization buys, per account ------
-# List price, $ per million tokens: input, output, cache read. Cache writes are
-# 1.25x input (5 min) and 2x (1 hour). A proxy for what the limit charges, not
-# the limit's own weights -- those are unpublished; this only has to rank plans.
-PRICES = {"fable": (8, 40, 0.2), "mythos": (8, 40, 0.2), "opus": (4, 20, 0.2),
-          "sonnet": (2, 10, 0.1), "haiku": (0.1, 0.5, 0.01)}
-CAP: dict[str, list] = {}    # account -> [dollars, points] over observed steps
-STEP: dict[str, list] = {}   # account -> [window reset, max utilization, dollars since it rose]
-MIN_POINTS = 0.05            # below this an account's estimate is noise
+# The proxy keeps a live estimator. A read-only recommendation replays the
+# same algorithm in a separate instance without loading the proxy or vault.
+estimator = Estimator()
+CAP, STEP = estimator.totals, estimator.steps
+learn, capacity, util_now = estimator.learn, estimator.capacity, estimator.util_now
+WEEKLY = {}  # account -> claim -> (used fraction, reset)
 
 
-def dollars(model: str | None, u: dict) -> float:
-    fam = next((f for f in PRICES if model and f in model), "opus")
-    inp, out, read = PRICES[fam]
-    cc = u.get("cache_creation") or {}
-    w5 = cc.get("ephemeral_5m_input_tokens", u.get("cache_creation_input_tokens", 0) or 0)
-    w1 = cc.get("ephemeral_1h_input_tokens", 0)
-    return ((u.get("input_tokens") or 0) * inp + (w5 or 0) * inp * 1.25
-            + (w1 or 0) * inp * 2 + (u.get("cache_read_input_tokens") or 0) * read
-            + (u.get("output_tokens") or 0) * out) / 1e6
+def remember_weekly(name, limits):
+    """Update only recognized weekly claims. Caller holds LOCK or is starting up."""
+    for claim in W.MOST_RESTRICTIVE:
+        if claim == "five_hour":
+            continue
+        try:
+            row = limits[claim]
+            used, reset = float(row["utilization"]), float(row["reset"])
+        except (KeyError, TypeError, ValueError, OverflowError):
+            continue
+        if 0 <= used <= 1 and 0 < reset < 253402300800:
+            WEEKLY.setdefault(name, {})[claim] = (used, reset)
 
 
-def learn(acct: str, model: str | None, limits: dict, usage: dict | None) -> None:
-    """Caller holds LOCK. Utilization comes in whole points (2 decimals), so
-    the spend between two rises is what one rise cost; summed over many rises
-    that is the account's capacity. Only rises of the window's running maximum
-    count: the header is stamped when a request starts and the row when it
-    ends, so concurrent requests make the series wobble (.34 .35 .34 .35), and
-    counting every rise doubled the points on the busiest accounts."""
-    try:
-        fh = limits["five_hour"]
-        util, reset = float(fh["utilization"]), float(fh["reset"])
-    except (KeyError, TypeError, ValueError):
-        return
-    st = STEP.get(acct)
-    if not st or st[0] != reset:
-        STEP[acct] = [reset, util, 0.0]      # a new window starts over
-        return
-    st[2] += dollars(model, usage) if usage else 0.0
-    if util > st[1]:
-        c = CAP.setdefault(acct, [0.0, 0.0])
-        c[0] += st[2]
-        c[1] += util - st[1]
-        st[1], st[2] = util, 0.0
-
-
-def util_now(acct: str, now: float) -> float:
-    st = STEP.get(acct)
-    return st[1] if st and st[0] > now else 0.0   # a rolled-over window is empty
-
-
-def capacity(acct: str) -> float:
-    """$ per point; an account without enough data counts as the median."""
-    known = sorted(d / p for d, p in CAP.values() if p >= MIN_POINTS)
-    d, p = CAP.get(acct, (0.0, 0.0))
-    if p >= MIN_POINTS:
-        return d / p
-    return known[len(known) // 2] if known else 1.0
-
-
-def load_usage(days: float = 7) -> None:
+def load_usage(days: float = HISTORY_DAYS) -> None:
     """Relearn capacity and current utilization from usage.jsonl at startup.
     shortcut: reads the whole file; bound it (seek to the tail) if it grows big."""
-    since = time.time() - days * 86400
+    now = time.time()
+    since = now - days * 86400
     try:
         with open(C.HOME / "usage.jsonl") as fh:
             for line in fh:
                 try:
                     row = json.loads(line)
-                    if row.get("t", 0) >= since:
-                        learn(row["acct"], row.get("model"), row.get("limits") or {},
-                              row.get("usage"))
+                    if since <= row.get("t", 0) <= now:
+                        limits = row.get("limits") or {}
+                        remember_weekly(row["acct"], limits)
+                        learn(row["acct"], row.get("model"), limits, row.get("usage"))
                 except (ValueError, KeyError, TypeError, AttributeError):
                     continue
     except OSError:
@@ -300,6 +269,8 @@ def record_utilization(name: str, headers) -> dict[str, dict]:
                 claim = C.ABBREV.get(abbrev)
                 if claim:
                     limits.setdefault(claim, {})[field[1:]] = val
+    with LOCK:
+        remember_weekly(name, limits)
     return limits
 
 
@@ -693,6 +664,11 @@ def probe(port: int, host: str = "127.0.0.1", timeout: float = 5) -> dict | None
 
 
 def serve(host="127.0.0.1", port=8790):
+    global PLACEMENT_THRESHOLD
+    try:
+        PLACEMENT_THRESHOLD = agentpool.parse_threshold(os.environ.get("CCPOOL_PLACEMENT_THRESHOLD", "100"))
+    except ValueError as exc:
+        sys.exit(f"ccpool: CCPOOL_PLACEMENT_THRESHOLD: {exc}")
     if not C.accounts():
         sys.exit("ccpool: no accounts. `ccpool add <name>` first.")
     load_pins()
