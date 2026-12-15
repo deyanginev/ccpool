@@ -1,4 +1,5 @@
 """Offline CLI and stdio tests. Only temporary profiles and a fake Codex binary."""
+import io
 import json
 import os
 from pathlib import Path
@@ -9,6 +10,7 @@ import time
 import unittest
 from unittest.mock import patch
 
+import ccpool
 import pool_codex
 
 CLI = Path(__file__).with_name("ccpool.py").resolve()
@@ -135,10 +137,42 @@ class PoolCLI(unittest.TestCase):
         (self.home / "codex-profiles.json").write_text('{"work":{}}')
         self.cli("launch", "work", fails=True)
 
-    def test_reject_invalid_telemetry(self):
-        self.cli("observe", "work", data='{"method":"account/rateLimits/updated","params":{}}', fails=True)
-        self.cli("observe", "work", data='secret invalid', fails=True)
+    @staticmethod
+    def token_event(thread, n):
+        return json.dumps({"method": "thread/tokenUsage/updated", "params": {
+            "threadId": thread, "tokenUsage": {"total": {"inputTokens": n, "outputTokens": 1}}
+        }}).encode()
+
+    def test_observe_skips_bad_lines_and_keeps_good_samples(self):
+        lines = [self.token_event("before", 10), b"secret invalid", self.token_event("secret", -1),
+                 b'{"method":"thread/tokenUsage/updated","params":{}}',
+                 b'{"method":"account/rateLimits/updated","params":{}}',
+                 b"\xff", b'{"method":"unrelated"}', self.token_event("after", 12)]
+        result = subprocess.run([sys.executable, "-B", str(CLI), "pool", "observe", "work"],
+                                env=self.env, input=b"\n".join(lines), capture_output=True, timeout=8)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        errors = [json.loads(line) for line in result.stderr.splitlines()]
+        self.assertEqual([e["line"] for e in errors], [2, 3, 4, 5, 6])
+        self.assertTrue(all(e["error"] for e in errors))
+        self.assertNotIn(b"secret", result.stderr + result.stdout)
+        samples = [json.loads(line) for line in result.stdout.splitlines()]
+        self.assertEqual([row["session"] for row in samples], ["before", "after"])
+        saved = (self.home / "codex-usage.jsonl").read_text().splitlines()
+        self.assertEqual([json.loads(line) for line in saved], samples)
+
+    def test_observe_stops_on_profile_change(self):
+        initial = {"work": {"home": str(self.profile), "since": 1}}
+        with (
+            patch.object(ccpool, "HOME", self.home),
+            patch("pool_cli.profiles", side_effect=[initial, {}]),
+            patch("sys.stdin", io.TextIOWrapper(io.BytesIO(self.token_event("s", 1)))),
+            patch("sys.stderr", new_callable=io.StringIO) as errors,
+        ):
+            self.assertEqual(ccpool.main(["pool", "observe", "work"]), 2)
+        self.assertIn("profile changed", json.loads(errors.getvalue())["error"])
         self.assertFalse((self.home / "codex-usage.jsonl").exists())
+
+    def test_reject_invalid_telemetry(self):
         for view in ({"limitId":"other"}, {"primary":{"usedPercent":101}},
                      {"primary":None}, {"primary":[]}):
             with self.assertRaises(ValueError):

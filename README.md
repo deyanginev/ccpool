@@ -74,8 +74,11 @@ intact. Historical totals group by label, so avoid recycling labels.
 An integration that already receives Codex app-server notifications can pipe
 one live JSON message per line to `ccpool pool observe work`. It accepts
 `account/rateLimits/updated` and `thread/tokenUsage/updated` and prints only
-normalized samples. It timestamps events on receipt. Use a single live feed
-per profile. A normal interactive launch does not supply these notifications.
+normalized samples. It timestamps events on receipt. Each malformed line produces
+one JSON error on stderr with its line number, and the feed continues. A change
+to the profile registration or a failed write stops observation with exit code 2.
+Use a single live feed per profile. A normal interactive launch does not supply
+these notifications.
 Only the observation feed supplies Codex thread pins and token history.
 
 * `pool status` groups accounts and capacity by provider. For each window,

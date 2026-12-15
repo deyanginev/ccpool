@@ -252,8 +252,14 @@ def run(home, args, write_atomic):
             os.execvpe("codex", ["codex", *rest], {**os.environ, "CODEX_HOME": str(folder)})
         return item
     if args.action == "observe":
-        for line in sys.stdin:
-            item = codex_event(account, json.loads(line), time.time())
+        for number, line in enumerate(sys.stdin.buffer, 1):
+            try:
+                item = codex_event(account, json.loads(line.decode("utf-8")), time.time())
+            except (ValueError, RecursionError):
+                # Do not expose raw notifications or decoder details on stderr.
+                print(json.dumps({"error": "invalid Codex notification", "line": number}),
+                      file=sys.stderr, flush=True)
+                continue
             if item is not None:
                 if profiles(home).get(account, {}).get("since") != profile["since"]:
                     raise ValueError("profile changed during observation")
