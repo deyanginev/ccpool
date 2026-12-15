@@ -5,8 +5,8 @@ its rate limit.
 
 Based on the idea behind [torkay/ccpool](https://github.com/torkay/ccpool), but
 a standard-library Python implementation. The optional `ccpool pool` commands
-also report Claude and Codex capacity and launch an explicitly selected Codex
-profile. They run independently of Prosper and dch.
+also report Claude and Codex capacity, recommend an account and launch a
+named or automatically selected Codex profile. They run independently of Prosper and dch.
 
 ## Install
 
@@ -21,9 +21,10 @@ git clone https://github.com/ventsislav-georgiev/ccpool
 ln -s "$PWD/ccpool/ccpool.py" ~/.local/bin/ccpool
 ```
 
-Use Python 3.10+ and the CLI for the provider you run. For the new pool
-commands, run from this source checkout and keep all Python modules together.
-An older Homebrew package may only include the Claude commands.
+Use Python 3.10+ and the CLI for the provider you run. Keep all Python modules
+from the same release together. The Claude proxy also needs `agentpool.py`
+and `pool_capacity.py`. If your Homebrew package lacks these files, use the
+source checkout above until the formula is updated.
 
 ## AgentPool
 
@@ -42,6 +43,52 @@ account-wide cooldowns in `state.json`. An account without a recent log entry
 may be missing. The session key is the Claude session ID for the main agent,
 or `SESSION_ID/AGENT_ID` for a worker. Pins are observations from the last
 hour, so they can differ from live proxy assignments.
+
+### Recommend an account
+
+```sh
+ccpool pool select claude --threshold 80
+ccpool pool select codex --session THREAD_ID
+```
+
+`select` uses local observations without probing accounts, reading credentials,
+reserving capacity or changing pins. It considers only accounts marked
+`available` for the requested provider. If no eligible account has fresh data,
+it returns a JSON error and exits with status 2.
+
+`select claude` excludes accounts with no proxy traffic in the last 15 minutes.
+It also excludes accounts with stale or reset quota windows until fresh readings
+arrive. It can still recommend a recently removed label. The live proxy checks
+membership and model-specific cooldowns when serving a request.
+
+Use `--session` to prefer an eligible recent match. Claude workers can inherit
+their parent session's account. Codex thread IDs are matched in full.
+Without a match, the selector prefers accounts below the soft usage threshold.
+Within each group it compares
+
+```text
+remaining quota fraction × estimated capacity × weekly pace / (active sessions + 1)
+```
+
+For Claude the quota fraction comes from the shared five-hour window.
+For Codex the most used nonweekly window sets the fraction. If only a weekly
+window exists, its remaining fraction counts once, with a neutral pace.
+
+An account with 20% of its week left and half the week still to run has a
+pace of 0.4, so it gets 40% of its otherwise available score. Pace is capped
+at 1. Missing weekly data is neutral. A threshold of 80 means 80% **used**.
+The default is 100. If all eligible accounts reach the threshold, the selector
+still recommends one.
+
+Ties favor the earlier reset. If those times also match, `select claude` uses
+first appearance in the observed `usage.jsonl` records and `select codex` uses
+profile registration order. The live Claude proxy uses vault order.
+
+The JSON result contains `provider`, `account`, `reason` (`pinned` or `ranked`),
+`score`, `active_sessions` and `weekly_pace`. Scores are relative weights for a
+single decision. Claude estimates plan sizes from its usage log. Codex profiles
+have equal capacity weights. Two simultaneous recommendations can return
+the same account.
 
 ### Codex profiles
 
@@ -68,6 +115,19 @@ unverified selection fails. It never retries with a different login or moves
 a running conversation. A hold affects new launches through this command.
 Forgetting removes the registration and leaves the Codex home and usage history
 intact. Historical totals group by label, so avoid recycling labels.
+
+For opt-in selection at launch, first refresh each registered profile you
+want considered. Then run, for example,
+
+```sh
+ccpool pool launch-auto --threshold 80
+```
+
+The command ranks local observations, refreshes the selected profile alone,
+checks it again and starts Codex in that profile's home. If the check fails,
+the command stops. It never silently tries a different login or changes
+accounts in a running Codex process. Pass Codex arguments after `--`. Use `pool launch LABEL` for a specific
+profile. The label `auto` remains an ordinary profile name.
 
 ### Live telemetry and accounting
 
@@ -166,12 +226,12 @@ Placement is built around moving as little as possible.
 - **One account per session.** Claude Code tags every request with its session
   id, and a subagent's with its agent id too. A new session goes to its own
   account; its subagents follow it there.
-- **Most headroom first.** The new session takes the eligible account with the
-  most five-hour headroom per live session: `(1 - utilization) x capacity /
-  (sessions + 1)`. Plans differ in size, so capacity is learned per account
-  from the usage log: list-price dollars spent per point of five-hour
-  utilization. An account without enough data counts as the median. Ties go to
-  the window that rolls over soonest.
+- **New placements.** The proxy uses the [selection score](#recommend-an-account)
+  with live pins, five-hour headroom and the most constrained weekly window
+  applicable to the model. An observed weekly window contributes until reset.
+  Capacity is estimated from list-price dollars per point of five-hour usage.
+  An account without enough history uses the median learned capacity. The
+  soft threshold only affects placement. Existing pins stay in place.
 - **Only the sessions on a spent account move.** When an account runs out, its
   sessions are placed again the same way, and the rest of the pool keeps its
   cache. The placements are kept in `state.json`, so restarting the proxy does
@@ -237,6 +297,7 @@ All under `CCPOOL_HOME`:
 | `CCPOOL_CLAUDE` | `claude` |
 | `CCPOOL_PROBE_BASE` | `https://api.anthropic.com` |
 | `CCPOOL_PROBE_MODEL` | `claude-haiku-4-5-20251001` |
+| `CCPOOL_PLACEMENT_THRESHOLD` | `100` (soft percent used, integer 50–100, overridden by `--threshold` for a single selection or automatic launch). Restart the proxy to change its setting. |
 | `CCPOOL_EXHAUSTED` | `1.0` (utilization at which an account is benched) |
 | `CCPOOL_UPSTREAM` | `https://api.anthropic.com` (where the proxy sends requests) |
 

@@ -10,6 +10,7 @@ import time
 from pathlib import Path
 
 import agentpool
+import pool_capacity
 import pool_codex
 
 DAY = 86400
@@ -42,7 +43,7 @@ def claude_sample(row):
     return item
 
 
-def records(home, since, now):
+def records(home, since, now, claude_observed=None):
     for filename, adapt in (("usage.jsonl", claude_sample), ("codex-usage.jsonl", None)):
         try:
             stream = (home / filename).open("rb")
@@ -58,7 +59,11 @@ def records(home, since, now):
                     if type(at) not in (int, float) or not since <= at <= now:
                         continue
                     if adapt:
-                        yield claude_sample(row)
+                        item = claude_sample(row)
+                        if claude_observed is not None and at >= now - pool_capacity.HISTORY_DAYS * DAY:
+                            claude_observed(row["acct"], row.get("model"),
+                                            row.get("limits") or {}, row.get("usage"))
+                        yield item
                     elif row.get("provider") == "codex":
                         label(row["account"])
                         if row.get("session") is not None:
@@ -190,7 +195,7 @@ def edit_profile(home, args, write_atomic, now):
     return {"action": args.action, "account": name}
 
 
-def status(home, now):
+def status(home, now, *, estimator=None, table=None):
     try:
         accounts = json.loads((home / "state.json").read_bytes()).get("accounts", {})
         if not isinstance(accounts, dict):
@@ -198,7 +203,8 @@ def status(home, now):
     except FileNotFoundError:
         accounts = {}
 
-    table = profiles(home)
+    if table is None:
+        table = profiles(home)
 
     def samples():
         # A Codex rate-limit read replaces the full view of this meter. A change
@@ -207,7 +213,8 @@ def status(home, now):
         for name, profile in table.items():
             yield {"provider": "codex", "account": name, "at": profile["since"],
                    "held_until": profile.get("held_until", 0)}
-        for row in records(home, now - 14 * DAY, now):
+        observed = estimator.learn if estimator is not None else None
+        for row in records(home, now - 14 * DAY, now, observed):
             if row["provider"] == "codex":
                 profile = table.get(row["account"])
                 if not profile or row["at"] < profile["since"]:
@@ -227,27 +234,54 @@ def status(home, now):
     return agentpool.build_status(samples(), now)
 
 
+def _select(home, args, now, table):
+    threshold = agentpool.parse_threshold(args.threshold)
+    session = label(args.session) if args.session is not None else None
+    estimator = pool_capacity.Estimator() if args.provider == "claude" else None
+    snapshot = status(home, now, estimator=estimator, table=table)
+    capacities = None
+    if estimator is not None:
+        capacities = {name: estimator.capacity(name) for name in snapshot["providers"]["claude"]["accounts"]}
+    return agentpool.select_account(snapshot, args.provider, session=session,
+                                    threshold=threshold, capacities=capacities)
+
+
 def run(home, args, write_atomic):
     now = time.time()
     if args.action in ("register", "forget", "hold", "release"):
         return edit_profile(home, args, write_atomic, now)
-    if args.action in ("refresh", "launch", "observe"):
+    if args.action in ("select", "launch-auto"):
+        if args.action == "launch-auto" and args.rest and args.rest[0] != "--":
+            raise ValueError("launch-auto requires -- before Codex arguments")
+        # Carry the exact registration used for ranking through to refresh.
+        table = profiles(home)
+        choice = _select(home, args, now, table)
+        if args.action == "select":
+            return choice
+        account = choice["account"]
+        if profiles(home).get(account) != table[account]:
+            raise ValueError("Codex profile changed during selection")
+        profile = table[account]
+    elif args.action in ("refresh", "launch", "observe"):
         account = label(args.account)
         profile = profiles(home).get(account)
         if profile is None:
             raise ValueError("register a Codex profile first")
-        folder = Path(profile["home"])
-    if args.action in ("refresh", "launch"):
-        if args.action == "launch" and profile.get("held_until", 0) > now:
+    if args.action in ("refresh", "launch", "launch-auto"):
+        launching = args.action != "refresh"
+        if launching and profile.get("held_until", 0) > now:
             raise ValueError("Codex profile is held")
+        folder = Path(profile["home"])
         limits = pool_codex.refresh(folder)
         item = {"provider": "codex", "account": account, "limits": limits, "at": time.time()}
         live = profiles(home).get(account)
-        if not live or live["since"] != profile["since"]:
+        if not live or live["since"] != profile["since"] or live["home"] != profile["home"]:
             raise ValueError("profile changed during refresh")
         save(home, item)
-        if args.action == "launch":
-            agentpool.validate_selection(status(home, time.time()), "codex", account)
+        if launching:
+            # Validate the refreshed meter, including a hold applied during the probe.
+            sample = dict(item, held_until=live.get("held_until", 0))
+            agentpool.validate_selection(agentpool.build_status([sample], time.time()), "codex", account)
             rest = args.rest[1:] if args.rest[:1] == ["--"] else args.rest
             os.execvpe("codex", ["codex", *rest], {**os.environ, "CODEX_HOME": str(folder)})
         return item
@@ -279,8 +313,16 @@ def run(home, args, write_atomic):
 
 
 def register(parser, home, write_atomic):
+    def selection_options(p):
+        p.add_argument("--session", help="prefer a recent eligible session match")
+        p.add_argument("--threshold", default=os.environ.get("CCPOOL_PLACEMENT_THRESHOLD", "100"),
+                       metavar="PERCENT", help="soft placement threshold, 50 to 100 percent used")
+
     sub = parser.add_subparsers(dest="action", required=True)
     sub.add_parser("status", help="last observed capacity by provider and account")
+    p = sub.add_parser("select", help="advisory account selection from observed capacity")
+    p.add_argument("provider", choices=agentpool.PROVIDERS)
+    selection_options(p)
     p = sub.add_parser("pin", help="look up a recently observed session")
     p.add_argument("provider", choices=agentpool.PROVIDERS)
     p.add_argument("session")
@@ -295,6 +337,10 @@ def register(parser, home, write_atomic):
     p = sub.add_parser("launch", help="check and launch the explicitly selected Codex profile")
     p.add_argument("account")
     p.add_argument("rest", nargs=argparse.REMAINDER, metavar="[-- ARGS]")
+    p = sub.add_parser("launch-auto", help="select, refresh and launch one Codex profile")
+    p.set_defaults(provider="codex")
+    selection_options(p)
+    p.add_argument("rest", nargs=argparse.REMAINDER, metavar="-- ARGS")
     p = sub.add_parser("hold", help="exclude a Codex profile from new launches")
     p.add_argument("account")
     p.add_argument("--hours", type=int, default=24, choices=range(1, 193), metavar="1..192")
