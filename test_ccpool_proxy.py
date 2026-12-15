@@ -22,6 +22,7 @@ import time
 import urllib.error
 import urllib.request
 from pathlib import Path
+from unittest.mock import patch
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
@@ -170,6 +171,28 @@ def main():
     port = px.server_port
 
     try:
+        print("\nProxy startup validates the placement threshold before opening a socket")
+        setting = "CCPOOL_PLACEMENT_THRESHOLD"
+        with patch.dict(os.environ), patch.object(C, "accounts", return_value={}) as accounts, \
+                patch.object(P, "Server") as server, patch.object(P, "PLACEMENT_THRESHOLD", 100):
+            for value in ("49", "101", "80.5", "invalid"):
+                os.environ[setting] = value
+                try:
+                    P.serve(port=0)
+                except SystemExit as exc:
+                    check(f"rejects {value} before loading accounts", setting in str(exc) and not accounts.called)
+                else:
+                    check(f"rejects {value}", False)
+            os.environ[setting] = "80"
+            try:
+                P.serve(port=0)
+            except SystemExit as exc:
+                check("accepts 80 and reaches the empty-vault check",
+                      P.PLACEMENT_THRESHOLD == 80 and "no accounts" in str(exc))
+            else:
+                check("stops at the empty vault", False)
+            check("startup checks never bind a socket", not server.called)
+
         print("\nThe point: a live session survives a limit hit")
         SPENT.clear(); SPENT.add("tok-one")
         SEEN.clear()
@@ -409,6 +432,11 @@ def main():
               P.place("opus", {"three"}) == "one" and not C.cooldowns("one"))
         P.PLACEMENT_THRESHOLD = 100
 
+        fresh()
+        P.STEP["one"] = [later, .99, 0.0]
+        P.WEEKLY["two"] = {"seven_day": (.51, time.time() + 7 * 86400)}
+        check("weekly pace does not send a new session to a 99% full account",
+              P.place("opus", {"three"}) == "two")
         fresh()
         weekly_reset = time.time() + 6 * 86400
         P.record_utilization("one", {

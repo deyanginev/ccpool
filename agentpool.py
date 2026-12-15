@@ -11,7 +11,6 @@ SHARED = ("five_hour", "seven_day")
 MAX_AGE = 15 * 60
 SESSION_IDLE = 60 * 60
 WEEK_SECONDS = 7 * 86400
-PACE_FLOOR = 0.5
 
 
 def _name(value):
@@ -170,8 +169,8 @@ def weekly_pace(used, reset, now):
 def placement_rank(used, capacity, sessions, pace, threshold=100):
     """Return ``(tier, negative_score)`` for sortable new-placement ranking.
 
-    Tier 0 is under the soft threshold and on pace; tier 1 is at/over the
-    threshold or below weekly pace; tier 2 is full or has no weekly headroom.
+    Tier 0 is under the soft threshold, tier 1 is at or above it, and
+    tier 2 has no headroom. Positive weekly pace scales the score only.
     """
     threshold = validate_threshold(threshold)
     if not (_number(used) and 0 <= used <= 1):
@@ -185,7 +184,7 @@ def placement_rank(used, capacity, sessions, pace, threshold=100):
     score = (1.0 - used) * capacity * pace / (sessions + 1)
     if used >= 1 or pace <= 0:
         tier = 2
-    elif used >= threshold / 100.0 or pace < PACE_FLOOR:
+    elif used >= threshold / 100.0:
         tier = 1
     else:
         tier = 0

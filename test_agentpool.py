@@ -197,6 +197,18 @@ class AgentPoolTests(unittest.TestCase):
         self.assertEqual(selected["weekly_pace"], 1.0)
         self.assertAlmostEqual(selected["score"], .1)
 
+    def test_weekly_pace_cannot_tier_a_nearly_full_account_above_an_empty_one(self):
+        for provider in ("claude", "codex"):
+            with self.subTest(provider=provider):
+                status = build_status([
+                    sample("busy", provider, limits={"five_hour": window(99)}),
+                    sample("spare", provider, limits={
+                        "five_hour": window(0), "seven_day": window(51, NOW + 7 * 86400)}),
+                ], NOW)
+                selected = select_account(status, provider)
+                self.assertEqual(selected["account"], "spare")
+                self.assertAlmostEqual(selected["score"], .49)
+
     def test_freshness_pacing_and_eligible_pins_outrank_raw_headroom(self):
         rows = [
             sample("stale", "codex", at=NOW - MAX_AGE - 1, limits={"five_hour": window(0)}),
@@ -205,7 +217,7 @@ class AgentPoolTests(unittest.TestCase):
                    limits={"five_hour": window(0)}),
             sample("fast", "codex", session="current", limits={
                 "five_hour": window(5), "seven_day": window(90, NOW + 7 * 86400)}),
-            sample("steady", "codex", limits={"five_hour": window(98)}),
+            sample("steady", "codex", limits={"five_hour": window(90)}),
         ]
         status = build_status(rows, NOW)
         before = copy.deepcopy(status)

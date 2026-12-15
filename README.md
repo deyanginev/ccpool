@@ -21,9 +21,10 @@ git clone https://github.com/ventsislav-georgiev/ccpool
 ln -s "$PWD/ccpool/ccpool.py" ~/.local/bin/ccpool
 ```
 
-Use Python 3.10+ and the CLI for the provider you run. For the new pool
-commands, run from this source checkout and keep all Python modules together.
-An older Homebrew package may only include the Claude commands.
+Use Python 3.10+ and the CLI for the provider you run. Keep all Python modules
+from the same release together. The Claude proxy also needs `agentpool.py`
+and `pool_capacity.py`. If your Homebrew package lacks these files, use the
+source checkout above until the formula is updated.
 
 ## AgentPool
 
@@ -53,14 +54,17 @@ ccpool pool select codex --session THREAD_ID
 `select` uses local observations without probing accounts, reading credentials,
 reserving capacity or changing pins. It considers only accounts marked
 `available` for the requested provider. If no eligible account has fresh data,
-it returns a JSON error and exits with status 2. A Claude recommendation describes
-observed labels, which can include a recently removed account. The live proxy
-checks membership and model-specific cooldowns when serving a request.
+it returns a JSON error and exits with status 2.
+
+`select claude` excludes accounts with no proxy traffic in the last 15 minutes.
+It also excludes accounts with stale or reset quota windows until fresh readings
+arrive. It can still recommend a recently removed label. The live proxy checks
+membership and model-specific cooldowns when serving a request.
 
 Use `--session` to prefer an eligible recent match. Claude workers can inherit
 their parent session's account. Codex thread IDs are matched in full.
-Without a match, the selector prefers accounts below the soft usage threshold
-and on track for their weekly reset. Within each group it compares
+Without a match, the selector prefers accounts below the soft usage threshold.
+Within each group it compares
 
 ```text
 remaining quota fraction × estimated capacity × weekly pace / (active sessions + 1)
@@ -71,11 +75,14 @@ For Codex the most used nonweekly window sets the fraction. If only a weekly
 window exists, its remaining fraction counts once, with a neutral pace.
 
 An account with 20% of its week left and half the week still to run has a
-pace of 0.4. Pace is capped at 1. Missing weekly data is neutral. A pace
-below 0.5 puts the account in the less preferred group. A threshold of 80
-means 80% **used**. The default is 100. If all eligible accounts are over
-the threshold, the selector still recommends one. Ties favor the earlier
-reset, then the original account order.
+pace of 0.4, so it gets 40% of its otherwise available score. Pace is capped
+at 1. Missing weekly data is neutral. A threshold of 80 means 80% **used**.
+The default is 100. If all eligible accounts reach the threshold, the selector
+still recommends one.
+
+Ties favor the earlier reset. If those times also match, `select claude` uses
+first appearance in the observed `usage.jsonl` records and `select codex` uses
+profile registration order. The live Claude proxy uses vault order.
 
 The JSON result contains `provider`, `account`, `reason` (`pinned` or `ranked`),
 `score`, `active_sessions` and `weekly_pace`. Scores are relative weights for a
